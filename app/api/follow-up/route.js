@@ -1,194 +1,256 @@
-import fs from 'fs/promises';
-import path from 'path';
+import { prisma } from '../../../lib/prisma';
+import { FOLLOW_UP_SYSTEM_PROMPT } from '../../../lib/prompts';
+import OpenAI from 'openai';
 
-export const dynamic = 'force-dynamic';
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY,
+});
 
-const DREAMS_FILE_PATH = path.join(process.cwd(), 'data', 'dreams.json');
+const FOLLOW_UP_MODEL = process.env.OPENAI_INTERPRET_MODEL || 'gpt-5.1';
+const MODERATION_MODEL = 'omni-moderation-latest';
 const MAX_FOLLOW_UPS_PER_DREAM = 2;
 
-function normalizeDreams(rawData) {
-  if (!Array.isArray(rawData)) {
-    return [];
-  }
+const SANITIZE_RULES = [
+  {
+    pattern:
+      /\b(бля(?:д|ть|т|ха)?|сук(?:а|и|ой|у)?|х(?:уй|ер|рен|уйня)|пизд[а-я]*|еб(?:ать|ан[а-я]*|уч|ло|лив)|мудак[а-я]*|урод[а-я]*|дебил[а-я]*)\b/giu,
+    replacement: '***',
+  },
+  {
+    pattern: /\b(негр[а-я]*|расист[а-я]*)\b/giu,
+    replacement: '[оскорбительное слово]',
+  },
+  {
+    pattern: /\b(гитлер[а-я]*|нацист[а-я]*|фашист[а-я]*|зиг[а-я]*)\b/giu,
+    replacement: '[опасное упоминание]',
+  },
+  {
+    pattern:
+      /\b(кокаин[а-я]*|героин[а-я]*|амфетамин[а-я]*|мет(?:адон|амфетамин)?[а-я]*|наркотик[а-я]*|спайс[а-я]*)\b/giu,
+    replacement: '[запрещённое вещество]',
+  },
+];
 
-  return rawData.filter((item) => item && typeof item === 'object');
+const HARD_BLOCK_PATTERNS = [
+  /\b(?:хочу|собираюсь|буду)\s+(?:убить|резать|насиловать)\b/iu,
+  /\b(?:heil|хайль)\b/iu,
+  /\b(?:цп|детск(?:ое|ая)\s+порно)\b/iu,
+];
+
+function normalizeId(value) {
+  if (typeof value === 'string') return value.trim();
+  if (value == null) return '';
+  return String(value).trim();
 }
 
-async function ensureDreamsFile() {
+function cleanSpaces(text) {
+  return (text || '')
+    .replace(/\r/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+function sanitizePublicText(text) {
+  let result = text || '';
+
+  for (const rule of SANITIZE_RULES) {
+    result = result.replace(rule.pattern, rule.replacement);
+  }
+
+  return cleanSpaces(result);
+}
+
+function hasHardBlock(text) {
+  return HARD_BLOCK_PATTERNS.some((pattern) => pattern.test(text || ''));
+}
+
+async function moderateText(text) {
+  if (!text) {
+    return {
+      flagged: false,
+      shouldHideFromArchive: false,
+      categories: {},
+    };
+  }
+
   try {
-    await fs.access(DREAMS_FILE_PATH);
-  } catch {
-    await fs.mkdir(path.dirname(DREAMS_FILE_PATH), { recursive: true });
-    await fs.writeFile(DREAMS_FILE_PATH, '[]', 'utf8');
+    const moderation = await openai.moderations.create({
+      model: MODERATION_MODEL,
+      input: text,
+    });
+
+    const result = moderation.results?.[0] || {};
+    const categories = result.categories || {};
+    const flagged = Boolean(result.flagged);
+
+    const severe =
+      Boolean(categories.hate) ||
+      Boolean(categories['hate/threatening']) ||
+      Boolean(categories['harassment/threatening']) ||
+      Boolean(categories['self-harm/instructions']) ||
+      Boolean(categories['self-harm/intent']) ||
+      Boolean(categories['sexual/minors']) ||
+      Boolean(categories.violence) ||
+      Boolean(categories['violence/graphic']) ||
+      Boolean(categories.illicit) ||
+      Boolean(categories['illicit/violent']);
+
+    return {
+      flagged,
+      shouldHideFromArchive: flagged || severe,
+      categories,
+    };
+  } catch (error) {
+    console.error('Ошибка moderation / follow-up:', error);
+
+    return {
+      flagged: false,
+      shouldHideFromArchive: false,
+      categories: {},
+    };
   }
 }
 
-async function readDreams() {
-  await ensureDreamsFile();
+function buildMessages(dreamText, interpretation, followUps, newQuestion) {
+  const messages = [
+    {
+      role: 'system',
+      content: FOLLOW_UP_SYSTEM_PROMPT,
+    },
+    {
+      role: 'user',
+      content: dreamText,
+    },
+    {
+      role: 'assistant',
+      content: interpretation,
+    },
+  ];
 
-  try {
-    const fileContent = await fs.readFile(DREAMS_FILE_PATH, 'utf8');
-    const parsed = JSON.parse(fileContent);
-    return normalizeDreams(parsed);
-  } catch {
-    return [];
-  }
-}
+  for (const item of followUps) {
+    const question = typeof item?.question === 'string' ? item.question.trim() : '';
+    const answer = typeof item?.answer === 'string' ? item.answer.trim() : '';
 
-async function writeDreams(dreams) {
-  await fs.mkdir(path.dirname(DREAMS_FILE_PATH), { recursive: true });
-  await fs.writeFile(
-    DREAMS_FILE_PATH,
-    JSON.stringify(normalizeDreams(dreams), null, 2),
-    'utf8'
-  );
-}
+    if (question) {
+      messages.push({
+        role: 'user',
+        content: question,
+      });
+    }
 
-function normalizeFollowUps(followUps) {
-  if (!Array.isArray(followUps)) {
-    return [];
-  }
-
-  return followUps
-    .map((item) => ({
-      question:
-        typeof item?.question === 'string' ? item.question.trim() : '',
-      answer: typeof item?.answer === 'string' ? item.answer.trim() : '',
-    }))
-    .filter((item) => item.question || item.answer)
-    .slice(0, MAX_FOLLOW_UPS_PER_DREAM);
-}
-
-function buildMockFollowUpAnswer(question, dreamText, interpretation, usedCount) {
-  const shortQuestion =
-    question.length > 180 ? `${question.slice(0, 180)}...` : question;
-
-  const shortDream =
-    typeof dreamText === 'string' && dreamText.length > 140
-      ? `${dreamText.slice(0, 140)}...`
-      : dreamText || 'сон уже сохранён';
-
-  const shortInterpretation =
-    typeof interpretation === 'string' && interpretation.length > 180
-      ? `${interpretation.slice(0, 180)}...`
-      : interpretation || 'толкование уже дано';
-
-  if (usedCount === 0) {
-    return `В твоём вопросе слышно, что именно эта деталь не отпускает. Обычно во сне цепляется не случайное, а то, где чувство сильнее всего задержалось внутри.
-
-Если держаться самого сна, то тут стоит смотреть не столько на буквальный образ, сколько на то, какое место он занял в общем ощущении сна. Иногда одна маленькая подробность и есть главный узел всего рассказа.
-
-Для макета я запомнила вопрос: ${shortQuestion}
-
-Сон: ${shortDream}
-
-Основное толкование: ${shortInterpretation}`;
+    if (answer) {
+      messages.push({
+        role: 'assistant',
+        content: answer,
+      });
+    }
   }
 
-  return `Тут уже можно смотреть глубже. Когда к одному и тому же сну приходит второе уточнение, значит в нём есть не просто образ, а живая зацепка, которая просит внимания.
+  messages.push({
+    role: 'user',
+    content: newQuestion,
+  });
 
-Иногда повторный вопрос нужен не для нового смысла, а чтобы точнее назвать то, что уже чувствовалось с самого начала, но не сразу сложилось в слова.
-
-Для макета я сохранила и это уточнение: ${shortQuestion}
-
-Сон: ${shortDream}
-
-Первое толкование: ${shortInterpretation}`;
+  return messages;
 }
 
 export async function POST(request) {
   try {
     const body = await request.json();
-
-    const dreamId =
-      typeof body?.dreamId === 'string' ? body.dreamId.trim() : '';
-
+    const dreamId = normalizeId(body?.dreamId);
     const question =
       typeof body?.question === 'string' ? body.question.trim() : '';
+    const isOwner = Boolean(body?.isOwner);
+    const hasGiftAccess = Boolean(body?.hasGiftAccess);
 
     if (!dreamId) {
-      return Response.json(
-        {
-          error: 'Не найден сон для уточнения.',
-        },
-        { status: 400 }
-      );
+      return Response.json({ error: 'Не найден сон.' }, { status: 400 });
     }
 
     if (!question) {
-      return Response.json(
-        {
-          error: 'Сначала напишите уточнение.',
-        },
-        { status: 400 }
-      );
+      return Response.json({ error: 'Пустой вопрос.' }, { status: 400 });
     }
 
-    const dreams = await readDreams();
-    const dreamIndex = dreams.findIndex((dream) => dream?.id === dreamId);
-
-    if (dreamIndex === -1) {
-      return Response.json(
-        {
-          error: 'Для этого сна не хватает данных для уточнения.',
+    const dream = await prisma.dream.findUnique({
+      where: { id: dreamId },
+      include: {
+        followUps: {
+          orderBy: { createdAt: 'asc' },
         },
+      },
+    });
+
+    if (!dream) {
+      return Response.json(
+        { error: 'Сон не найден в базе.' },
         { status: 404 }
       );
     }
 
-    const dream = dreams[dreamIndex];
-    const followUps = normalizeFollowUps(dream.followUps);
-
-    if (followUps.length >= MAX_FOLLOW_UPS_PER_DREAM) {
+    if (
+      !isOwner &&
+      !hasGiftAccess &&
+      dream.followUps.length >= MAX_FOLLOW_UPS_PER_DREAM
+    ) {
       return Response.json(
-        {
-          error: 'Для этого сна уже использованы оба уточнения.',
-        },
+        { error: 'Для этого сна уже использованы оба уточнения.' },
         { status: 400 }
       );
     }
 
-    const answer = buildMockFollowUpAnswer(
-      question,
+    const questionModeration = await moderateText(question);
+    const safeQuestion = sanitizePublicText(question);
+
+    const messages = buildMessages(
       dream.dreamText,
       dream.interpretation,
-      followUps.length
+      dream.followUps,
+      question
     );
 
-    const updatedFollowUps = normalizeFollowUps([
-      ...followUps,
-      { question, answer },
-    ]);
+    const completion = await openai.chat.completions.create({
+      model: FOLLOW_UP_MODEL,
+      temperature: 0.85,
+      messages,
+    });
 
-    const updatedDream = {
-      ...dream,
-      followUps: updatedFollowUps,
-    };
+    const rawAnswer = completion.choices?.[0]?.message?.content?.trim();
 
-    const updatedDreams = [...dreams];
-    updatedDreams[dreamIndex] = updatedDream;
+    if (!rawAnswer) {
+      return Response.json(
+        { error: 'Не удалось получить ответ.' },
+        { status: 500 }
+      );
+    }
 
-    await writeDreams(updatedDreams);
+    const answerModeration = await moderateText(rawAnswer);
+    const safeAnswer = sanitizePublicText(rawAnswer);
+
+    const blocked =
+      hasHardBlock(question) ||
+      questionModeration.shouldHideFromArchive ||
+      answerModeration.shouldHideFromArchive;
+
+    const savedFollowUp = await prisma.followUp.create({
+      data: {
+        dreamId: dream.id,
+        question: blocked ? '[уточнение скрыто]' : safeQuestion || '[уточнение скрыто]',
+        answer: safeAnswer || '[ответ скрыт]',
+      },
+    });
 
     return Response.json({
-      success: true,
-      answer,
-      followUp: {
-        question,
-        answer,
+      answer: savedFollowUp.answer,
+      followUp: savedFollowUp,
+      moderation: {
+        blocked,
+        sanitized: safeQuestion !== question || safeAnswer !== rawAnswer,
       },
-      followUps: updatedFollowUps,
-      dreamId,
-      mockMode: true,
     });
   } catch (error) {
-    console.error('Ошибка /api/follow-up:', error);
-
-    return Response.json(
-      {
-        error: 'Не удалось получить уточнение. Попробуйте ещё раз.',
-      },
-      { status: 500 }
-    );
+    console.error('Ошибка OpenAI / follow-up:', error);
+    return Response.json({ error: 'Ошибка сервера' }, { status: 500 });
   }
 }

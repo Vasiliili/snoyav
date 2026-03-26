@@ -1,126 +1,211 @@
-import { NextResponse } from 'next/server';
-import fs from 'fs/promises';
-import path from 'path';
+import { prisma } from '../../../lib/prisma';
+import { INTERPRET_SYSTEM_PROMPT } from '../../../lib/prompts';
 import OpenAI from 'openai';
 
 const openai = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
 });
 
-const dreamsFilePath = path.join(process.cwd(), 'data', 'dreams.json');
+const INTERPRET_MODEL = process.env.OPENAI_INTERPRET_MODEL || 'gpt-5.1';
+const MODERATION_MODEL = 'omni-moderation-latest';
 
-const FREE_DREAMS_PER_DAY = 3;
-const TRIAL_HOURS = 24;
-const TRIAL_MS = TRIAL_HOURS * 60 * 60 * 1000;
+const SANITIZE_RULES = [
+  {
+    pattern:
+      /\b(бля(?:д|ть|т|ха)?|сук(?:а|и|ой|у)?|х(?:уй|ер|рен|уйня)|пизд[а-я]*|еб(?:ать|ан[а-я]*|уч|ло|лив)|мудак[а-я]*|урод[а-я]*|дебил[а-я]*)\b/giu,
+    replacement: '***',
+  },
+  {
+    pattern: /\b(негр[а-я]*|расист[а-я]*)\b/giu,
+    replacement: '[оскорбительное слово]',
+  },
+  {
+    pattern: /\b(гитлер[а-я]*|нацист[а-я]*|фашист[а-я]*|зиг[а-я]*)\b/giu,
+    replacement: '[опасное упоминание]',
+  },
+  {
+    pattern:
+      /\b(кокаин[а-я]*|героин[а-я]*|амфетамин[а-я]*|мет(?:адон|амфетамин)?[а-я]*|наркотик[а-я]*|спайс[а-я]*)\b/giu,
+    replacement: '[запрещённое вещество]',
+  },
+];
 
-async function readDreams() {
-  try {
-    const file = await fs.readFile(dreamsFilePath, 'utf8');
-    const parsed = JSON.parse(file);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
+const HARD_BLOCK_PATTERNS = [
+  /\b(?:хочу|собираюсь|буду)\s+(?:убить|резать|насиловать)\b/iu,
+  /\b(?:heil|хайль)\b/iu,
+  /\b(?:цп|детск(?:ое|ая)\s+порно)\b/iu,
+];
+
+function cleanSpaces(text) {
+  return text
+    .replace(/\r/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+function sanitizePublicText(text) {
+  let result = text || '';
+
+  for (const rule of SANITIZE_RULES) {
+    result = result.replace(rule.pattern, rule.replacement);
   }
+
+  return cleanSpaces(result);
 }
 
-async function writeDreams(data) {
-  await fs.writeFile(dreamsFilePath, JSON.stringify(data, null, 2), 'utf8');
+function hasHardBlock(text) {
+  return HARD_BLOCK_PATTERNS.some((pattern) => pattern.test(text || ''));
 }
 
-function isTrialActiveByStartedAt(trialStartedAt) {
-  if (!trialStartedAt) return false;
+async function moderateText(text) {
+  if (!text) {
+    return {
+      flagged: false,
+      shouldHideFromArchive: false,
+      categories: {},
+    };
+  }
 
-  const started = Number(trialStartedAt);
+  try {
+    const moderation = await openai.moderations.create({
+      model: MODERATION_MODEL,
+      input: text,
+    });
 
-  if (!Number.isFinite(started)) return false;
+    const result = moderation.results?.[0] || {};
+    const categories = result.categories || {};
+    const flagged = Boolean(result.flagged);
 
-  return Date.now() - started < TRIAL_MS;
-}
+    const severe =
+      Boolean(categories.hate) ||
+      Boolean(categories['hate/threatening']) ||
+      Boolean(categories['harassment/threatening']) ||
+      Boolean(categories['self-harm/instructions']) ||
+      Boolean(categories['self-harm/intent']) ||
+      Boolean(categories['sexual/minors']) ||
+      Boolean(categories.violence) ||
+      Boolean(categories['violence/graphic']) ||
+      Boolean(categories.illicit) ||
+      Boolean(categories['illicit/violent']);
 
-function getTodayKey() {
-  return new Date().toISOString().slice(0, 10);
+    return {
+      flagged,
+      shouldHideFromArchive: flagged || severe,
+      categories,
+    };
+  } catch (error) {
+    console.error('Ошибка moderation:', error);
+
+    return {
+      flagged: false,
+      shouldHideFromArchive: false,
+      categories: {},
+    };
+  }
 }
 
 export async function POST(request) {
   try {
     const body = await request.json();
-    const dreamText = typeof body?.dreamText === 'string' ? body.dreamText.trim() : '';
-    const publishToArchive = Boolean(body?.publishToArchive);
+
+    const dreamText =
+      typeof body?.dreamText === 'string' ? body.dreamText.trim() : '';
+    const publishToArchive = body?.publishToArchive ?? true;
     const trialStartedAt = body?.trialStartedAt;
+    const isOwner = Boolean(body?.isOwner);
+    const hasGiftAccess = Boolean(body?.hasGiftAccess);
 
     if (!dreamText) {
-      return NextResponse.json({ error: 'Нет текста сна' }, { status: 400 });
+      return Response.json({ error: 'Пустой сон.' }, { status: 400 });
     }
 
-    const trialActive = isTrialActiveByStartedAt(trialStartedAt);
-    const dreams = await readDreams();
+    if (!isOwner && !hasGiftAccess && trialStartedAt) {
+      const since = new Date(Number(trialStartedAt));
 
-    if (!trialActive) {
-      const todayKey = getTodayKey();
+      if (!Number.isNaN(since.getTime())) {
+        const todayCount = await prisma.dream.count({
+          where: {
+            createdAt: {
+              gte: since,
+            },
+          },
+        });
 
-      const todayDreamsCount = dreams.filter((dream) => {
-        if (!dream?.createdAt) return false;
-        return String(dream.createdAt).slice(0, 10) === todayKey;
-      }).length;
-
-      if (todayDreamsCount >= FREE_DREAMS_PER_DAY) {
-        return NextResponse.json({ limitReached: true }, { status: 200 });
+        if (todayCount >= 3) {
+          return Response.json({ limitReached: true });
+        }
       }
     }
 
+    const inputModeration = await moderateText(dreamText);
+    const safeDreamText = sanitizePublicText(dreamText);
+
     const completion = await openai.chat.completions.create({
-      model: 'gpt-4o-mini',
+      model: INTERPRET_MODEL,
+      temperature: 0.95,
       messages: [
         {
           role: 'system',
-          content: `Ты — Марфа, толковательница снов.
-Ты говоришь мягко, тепло, по-человечески.
-Не говоришь, что ты искусственный интеллект.
-Не используешь сухой научный язык.
-Не ставишь диагнозов.
-Не пугаешь человека.
-Не выдаёшь сон за пророчество.
-Ты вслушиваешься в настроение сна, в образы, в внутреннее движение души.
-Отвечай атмосферно, бережно, ясно и живо.
-Избегай длинных списков и тяжёлых объяснений.
-Пиши как спокойный живой отклик на сон.`,
+          content: INTERPRET_SYSTEM_PROMPT,
         },
         {
           role: 'user',
           content: dreamText,
         },
       ],
-      temperature: 0.85,
     });
 
-    const interpretation =
-      completion.choices?.[0]?.message?.content?.trim() ||
-      'Не удалось услышать сон достаточно ясно. Попробуйте рассказать его ещё раз.';
+    const rawInterpretation =
+      completion.choices?.[0]?.message?.content?.trim() || '';
 
-    const newDream = {
-      id: Date.now().toString(),
-      text: dreamText,
-      interpretation,
-      createdAt: new Date().toISOString(),
-      trialStartedAt: trialStartedAt || null,
-      isPublic: trialActive ? publishToArchive : true,
-      followUps: [],
-    };
+    if (!rawInterpretation) {
+      return Response.json(
+        { error: 'Не удалось получить толкование.' },
+        { status: 500 }
+      );
+    }
 
-    dreams.push(newDream);
-    await writeDreams(dreams);
+    const outputModeration = await moderateText(rawInterpretation);
+    const safeInterpretation = sanitizePublicText(rawInterpretation);
 
-    return NextResponse.json({
-      interpretation,
-      dreamId: newDream.id,
-      followUps: newDream.followUps,
+    const archiveBlocked =
+      hasHardBlock(dreamText) ||
+      inputModeration.shouldHideFromArchive ||
+      outputModeration.shouldHideFromArchive;
+
+    const finalIsPublic = Boolean(publishToArchive) && !archiveBlocked;
+
+    const savedDream = await prisma.dream.create({
+      data: {
+        dreamText: safeDreamText || '[текст скрыт]',
+        interpretation: safeInterpretation,
+        isPublic: finalIsPublic,
+      },
+      include: {
+        followUps: {
+          orderBy: {
+            createdAt: 'asc',
+          },
+        },
+      },
+    });
+
+    return Response.json({
+      interpretation: savedDream.interpretation,
+      dreamId: savedDream.id,
+      followUps: savedDream.followUps,
+      isPublic: savedDream.isPublic,
+      moderation: {
+        archiveBlocked,
+        sanitized:
+          safeDreamText !== dreamText ||
+          safeInterpretation !== rawInterpretation,
+      },
     });
   } catch (error) {
     console.error('Ошибка OpenAI / interpret:', error);
-
-    return NextResponse.json(
-      { error: 'Не удалось получить ответ. Попробуйте ещё раз.' },
-      { status: 500 }
-    );
+    return Response.json({ error: 'Ошибка сервера' }, { status: 500 });
   }
 }

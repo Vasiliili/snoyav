@@ -5,13 +5,6 @@
   --foreground: #171717;
 }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
 @media (prefers-color-scheme: dark) {
   :root {
     --background: #0a0a0a;
@@ -331,34 +324,55 @@ body {
   position: relative;
 }
 
-.interpretation-text {
-  min-height: 160px;
-  margin: 0;
-  white-space: pre-line;
-  font-size: 17px;
-  line-height: 1.8;
-  color: #2f2218;
-  transition: opacity 1.2s ease;
+.follow-up-text-wrap {
+  min-height: 20px;
 }
 
-.interpretation-text span {
-  display: block;
-  opacity: 0;
-  animation: dreamReveal 1.8s ease forwards;
+.interpretation-text,
+.follow-up-answer {
+  margin: 0;
+  white-space: normal;
+  text-align: left;
+  color: #2f2218;
   letter-spacing: 0.01em;
-  margin-bottom: 10px;
+}
+
+.interpretation-text {
+  min-height: 160px;
+  font-size: 17px;
+  line-height: 1.85;
+}
+
+.follow-up-answer {
+  font-size: 14px;
+  line-height: 1.8;
+  color: rgba(47, 34, 24, 0.88);
+}
+
+.reveal-part {
+  display: block;
+  margin-bottom: 12px;
+  opacity: 0;
+  filter: blur(4px);
+  animation: dreamReveal 1.5s ease forwards;
+}
+
+.reveal-part:last-child {
+  margin-bottom: 0;
 }
 
 .ghost-text {
-  visibility: hidden;
-  white-space: pre-line;
-  padding-right: 4px;
+  display: none;
+}
+
+.ghost-text .reveal-part {
+  opacity: 1;
+  filter: none;
+  animation: none;
 }
 
 .live-text {
-  position: absolute;
-  inset: 0;
-  overflow-y: auto;
+  position: relative;
   padding-right: 4px;
 }
 
@@ -371,7 +385,7 @@ body {
 @keyframes dreamReveal {
   from {
     opacity: 0;
-    filter: blur(3px);
+    filter: blur(4px);
   }
   to {
     opacity: 1;
@@ -511,8 +525,13 @@ body {
 
   .interpretation-text {
     font-size: 16px;
-    line-height: 1.75;
+    line-height: 1.8;
     min-height: 180px;
+  }
+
+  .follow-up-answer {
+    font-size: 14px;
+    line-height: 1.75;
   }
 
   .stamp-button {

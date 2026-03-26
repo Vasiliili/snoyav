@@ -1,32 +1,38 @@
-import { Geist, Geist_Mono } from 'next/font/google';
 import './globals.css';
-
-const geistSans = Geist({
-  variable: '--font-geist-sans',
-  subsets: ['latin'],
-});
-
-const geistMono = Geist_Mono({
-  variable: '--font-geist-mono',
-  subsets: ['latin'],
-});
+import Script from 'next/script';
 
 export const metadata = {
-  title: {
-    default: 'СНОЯВЬ',
-    template: '%s | СНОЯВЬ',
+  title: 'СНОЯВЬ',
+  description: 'Сон — скрытая часть души',
+  manifest: '/manifest.json',
+
+  verification: {
+    yandex: '5ecdcd4b92b72e0a',
+    google: '_9ymWR_X7sdwoaxXeWoB61OQ3dmso7OKPCYXemADVlk',
   },
-  description: 'СНОЯВЬ — между сном и явью. Тихое пространство для снов и их толкования.',
+
+  icons: {
+    icon: '/favicon.ico',
+    apple: '/icon-192.png',
+  },
 };
 
 export default function RootLayout({ children }) {
   return (
     <html lang="ru">
-      <body
-        className={`${geistSans.variable} ${geistMono.variable} antialiased`}
-      >
-        {children}
-      </body>
+      <body>{children}</body>
+
+      <Script id="snoyav-sw-register" strategy="afterInteractive">
+        {`
+          if ('serviceWorker' in navigator) {
+            window.addEventListener('load', function () {
+              navigator.serviceWorker.register('/sw.js').catch(function (error) {
+                console.error('Service Worker registration failed:', error);
+              });
+            });
+          }
+        `}
+      </Script>
     </html>
   );
 }

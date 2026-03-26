@@ -43,3 +43,6 @@ next-env.d.ts
 /app/generated/prisma
 /app/node_modules
 /app/generated/prisma
+
+.vercel
+.env*.local
